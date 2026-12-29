@@ -104,7 +104,10 @@ export function shouldSkipGate(gate: ChainGate, fromPhase: FromPhase): boolean {
  * status cannot be read, and the caller then falls back to the name list rather
  * than silently treating every output as uncaptured.
  */
-function capturedDiffFiles(root: string, base: string): { captured: string[]; touched: string[] } | null {
+function capturedDiffFiles(
+  root: string,
+  base: string,
+): { captured: string[]; touched: string[] } | null {
   try {
     // The LOCAL base, and only the local base. `collectDiffFiles` prefers
     // `origin/<base>`, which is the wrong question here: `mergeToLocalBase`
@@ -199,7 +202,10 @@ function baseMemoryShapeProblem(memory: Record<string, unknown>): string | null 
   return null;
 }
 
-function baseMemoryConfig(root: string, config: WorkflowConfig): MemoryConfig & {
+function baseMemoryConfig(
+  root: string,
+  config: WorkflowConfig,
+): MemoryConfig & {
   malformed?: boolean;
 } {
   const raw = blobAt(root, config.branches.base, CONFIG_FILENAME);
@@ -213,7 +219,11 @@ function baseMemoryConfig(root: string, config: WorkflowConfig): MemoryConfig & 
     // to nothing, so the defaults' `enabled: false` came back and every memory
     // gate went unbuilt — the unreadable-config path fails closed and this one
     // walked around it.
-    if (parsed.memory === null || typeof parsed.memory !== 'object' || Array.isArray(parsed.memory)) {
+    if (
+      parsed.memory === null ||
+      typeof parsed.memory !== 'object' ||
+      Array.isArray(parsed.memory)
+    ) {
       return { ...DEFAULT_CONFIG.memory, enabled: true, malformed: true };
     }
     // The FIELDS are checked, not just the container. `{"memory":{"enable":true}}`
@@ -401,7 +411,9 @@ function memoryWeakeningGate(options: {
     };
   }
 
-  const unapproved = weakenings.filter((w) => !changelogApproves(prdContent, config.owners, w.path));
+  const unapproved = weakenings.filter(
+    (w) => !changelogApproves(prdContent, config.owners, w.path),
+  );
   if (unapproved.length > 0) {
     return {
       ok: false,
@@ -520,7 +532,32 @@ export function buildGateChain(options: {
       label: 'independent-review ledger + schema',
       fn: () => {
         if (!tasksContent) {
-          return { ok: false, why: 'no tasks file — independent-review ledger missing' };
+          // PRD-042 FR-4: name the path and the row. The first external adopter
+          // run stopped here and had to reverse-engineer both from the package's
+          // templates directory — a stop that knows what it wants and does not
+          // say so is a puzzle, not a gate.
+          const tasksKind = config.dirs.artifacts.tasks;
+          const expected = `${tasksKind.dir}/${config.dirs.stateRoles.wip}/${tasksKind.prefix}-${String(record.number).padStart(config.idPattern.width, '0')}-${record.slug}.md`;
+          // A prefix carrying a path separator names a file the state reader
+          // can never index, and `gate new --tasks` refuses it (phase-6 round
+          // 9, Medium). Recommending that command here would send an adopter
+          // to a refusal instead of to the configuration that caused it.
+          if (/[\\/]/.test(tasksKind.prefix)) {
+            return {
+              ok: false,
+              why:
+                `dirs.artifacts.tasks.prefix ("${tasksKind.prefix}") contains a path separator, ` +
+                'so the task artifact would be written where the state reader cannot index it — ' +
+                'fix the prefix before creating the file',
+            };
+          }
+          return {
+            ok: false,
+            why:
+              `no tasks file at ${expected} — create it with \`gate new --tasks ${record.prd}\`. ` +
+              'Its Verification Ledger needs an `independent-review` row whose Command / Check ' +
+              'names the review artifact path and whose Result is `passed`',
+          };
         }
         const check = validateTasksReviewRow(config, root, tasksContent, record.number);
         return check.ok ? { ok: true } : { ok: false, why: check.issues.join('; ') };
@@ -573,14 +610,15 @@ export function buildGateChain(options: {
       label: `memory: disabling the contract needs an owner acceptance`,
       fn: () => ({
         ok: false,
-        why: basePolicy.malformed === true
-          ? `\`${config.branches.base}\` has a malformed \`memory\` block in ` +
-            `${CONFIG_FILENAME}, so the policy in force there cannot be read — and an ` +
-            `unreadable policy is not permission to run without one. Repair the base ` +
-            `configuration, then close`
-          : `\`memory.enabled\` is true on \`${config.branches.base}\` and false here — this ` +
-            `merge would disable the memory contract for the repository. That is a policy ` +
-            `change, not a close: revert it, or land it as its own owner-accepted work item`,
+        why:
+          basePolicy.malformed === true
+            ? `\`${config.branches.base}\` has a malformed \`memory\` block in ` +
+              `${CONFIG_FILENAME}, so the policy in force there cannot be read — and an ` +
+              `unreadable policy is not permission to run without one. Repair the base ` +
+              `configuration, then close`
+            : `\`memory.enabled\` is true on \`${config.branches.base}\` and false here — this ` +
+              `merge would disable the memory contract for the repository. That is a policy ` +
+              `change, not a close: revert it, or land it as its own owner-accepted work item`,
       }),
     });
   }
