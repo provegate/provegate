@@ -1,7 +1,7 @@
 {
   "name": "provegate",
   "version": "0.3.0",
-  "description": "Gate autonomous AI coding on machine-checkable evidence. Prove it, then let it propagate.",
+  "description": "Open-source verification gate for AI coding agents. Your agent's \"done\" is not evidence: gate it on exit codes.",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -45,7 +45,11 @@
     "verification",
     "evidence",
     "prd",
-    "cli"
+    "cli",
+    "ai-coding-agents",
+    "claude-code",
+    "codex",
+    "quality-gates"
   ],
   "repository": {
     "type": "git",
