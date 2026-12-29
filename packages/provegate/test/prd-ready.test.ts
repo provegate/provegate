@@ -6,6 +6,8 @@ import { DEFAULT_CONFIG, type WorkflowConfig } from '../src/core/config/index.js
 import { defaultManifest, type GatesManifest } from '../src/core/gates/manifest.js';
 import { lintPrd } from '../src/core/gates/prd-ready.js';
 import { repoPath } from './helpers/repo-reads.js';
+import { createPrd } from '../src/core/run/new.js';
+import { initWorkspace } from '../src/core/run/init.js';
 
 const cfg = DEFAULT_CONFIG;
 const manifest = defaultManifest(cfg);
@@ -133,7 +135,6 @@ afterEach(() => {
 });
 
 describe('FR-2 memory readiness gate', () => {
-
   const on: WorkflowConfig = { ...cfg, memory: { ...cfg.memory, enabled: true } };
 
   const record = (over: Partial<Record<string, string>> = {}): string =>
@@ -248,9 +249,7 @@ describe('FR-2 memory readiness gate', () => {
     });
 
     it('an input naming a superseded record', () => {
-      const root = fixture([
-        { slug: 'sample-record', content: record({ status: 'superseded' }) },
-      ]);
+      const root = fixture([{ slug: 'sample-record', content: record({ status: 'superseded' }) }]);
       expect(lintPrd(on, manifest, VALID, root).issues).toEqual([
         "Memory Inputs: 'sample-record' is superseded — it cannot be an input",
       ]);
@@ -421,7 +420,9 @@ describe('FR-2 memory readiness gate', () => {
       const content = VALID.replace('`sample-record`', '`unindexed`');
       const issues = lintPrd(on, manifest, content, root).issues;
       expect(issues).toContainEqual("Memory Inputs: 'unindexed' is not an active indexed record");
-      expect(issues).toContainEqual(expect.stringContaining('learnings/unindexed.md has no pointer'));
+      expect(issues).toContainEqual(
+        expect.stringContaining('learnings/unindexed.md has no pointer'),
+      );
     });
 
     it('enabled without a root fails closed rather than skipping', () => {
@@ -599,5 +600,28 @@ describe('phase 6 round 8 regressions', () => {
     expect(lintPrd(on, manifest, content, root).issues).toContainEqual(
       '`## Durable Artifacts` is declared more than once — exactly one section is parseable',
     );
+  });
+});
+
+describe('gate new omission cannot escape an enabled contract (PRD-042 FR-3)', () => {
+  const on: WorkflowConfig = { ...cfg, memory: { ...cfg.memory, enabled: true } };
+
+  it('a PRD created with memory OFF passes there and FAILS where the contract is on', () => {
+    const root = mkdtempSync(join(tmpdir(), 'provegate-fr3-'));
+    roots.push(root);
+    initWorkspace(cfg, root);
+    const created = createPrd(cfg, root, { slug: 'memory-off-item' });
+    const content = readFileSync(created.path, 'utf8');
+    expect(content).not.toContain('## Memory Inputs');
+
+    // Where the contract is off, the absence is legal.
+    expect(lintPrd(cfg, defaultManifest(cfg), content, root, 1).ok).toBe(true);
+
+    // Carried into a repository that enabled the contract, the same bytes must
+    // fail. Without this arm, `gate new` would be a way to opt out of a policy
+    // the repository turned on.
+    const strict = lintPrd(on, defaultManifest(on), content, root, 1);
+    expect(strict.ok).toBe(false);
+    expect(strict.issues.join(' ')).toMatch(/Memory Inputs|Memory Outputs/);
   });
 });

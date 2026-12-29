@@ -10,7 +10,12 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import { ConfigError, DEFAULT_CONFIG, loadConfig, type WorkflowConfig } from './core/config/index.js';
+import {
+  ConfigError,
+  DEFAULT_CONFIG,
+  loadConfig,
+  type WorkflowConfig,
+} from './core/config/index.js';
 import {
   buildQueue,
   buildState,
@@ -41,7 +46,9 @@ import {
   baseWorktreeReady,
   buildGateChain,
   claimPrd,
+  createCompanion,
   createPrd,
+  type CompanionKind,
   initWorkspace,
   planPractices,
   planPrompts,
@@ -120,7 +127,7 @@ function usage(): string {
     '',
     'COMMANDS',
     '  init     scaffold the workflow tree + starter configs (--dry-run) (--practices: install the practices pack)',
-    '  new      create the next PRD from the shipped template (gate new <slug> [--class=X] [--template=path])',
+    '  new      create the next PRD, or a tasks/review artifact for one (gate new <slug> [--class=X] [--template=path] | --tasks <ID> | --review <ID>)',
     '  open     claim a PRD: lease its conflict surface or refuse on overlap ([--steal] [--worktree] [--hours=N])',
     '  renew    extend your lease (idempotent refresh) (gate renew PRD-XXX [--hours=N])',
     '  release  drop a PRD lease under the claim mutex (gate release PRD-XXX [--force])',
@@ -215,9 +222,7 @@ function runInit(args: string[]): number {
       console.log('       Add the block below to workflow.config.json, then re-run:');
       console.log('');
       console.log(promptsConfigBlock(config, packageDir));
-      console.log(
-        '[init] an existing config is never edited — this block is the activation path.',
-      );
+      console.log('[init] an existing config is never edited — this block is the activation path.');
       return 1;
     }
     try {
@@ -253,9 +258,7 @@ function runInit(args: string[]): number {
       if (action.kind === 'file') console.log(`    ${action.path}`);
     }
     console.log('');
-    console.log(
-      '[init] this store installs ONE WAY. To reinstall after a package upgrade,',
-    );
+    console.log('[init] this store installs ONE WAY. To reinstall after a package upgrade,');
     console.log(
       '       delete EVERY path above — not just the store directory — and run this again.',
     );
@@ -273,15 +276,137 @@ function runInit(args: string[]): number {
   return 0;
 }
 
+const NEW_USAGE =
+  'usage: gate new <slug> [--class=X] [--template=path] | gate new --tasks <ID> | gate new --review <ID>';
+
+/**
+ * `gate new` has three productions and they are mutually exclusive. Each
+ * ambiguous form gets its own refusal naming what was ambiguous: a command that
+ * guesses which production was meant writes the wrong file into the wrong place,
+ * and the adopter finds out at Phase 6.
+ */
 function runNew(args: string[]): number {
-  const unknown = unknownOption(args, ['--class', '--template']);
+  const unknown = unknownOption(args, ['--class', '--template', '--tasks', '--review']);
   if (unknown !== null) {
     console.error(`[new] unknown option ${unknown} — refusing rather than guessing what it meant`);
     return 1;
   }
-  const slug = args.find((a) => !a.startsWith('--'));
+  // A VALUE option written bare (`--class`, `--template`) is refused before
+  // anything dispatches (phase-6 round 1, High). Recognizing the name and not
+  // its form let `gate new --tasks PRD-001 --class` write a tasks file while
+  // silently discarding an argument the author meant to matter.
+  for (const name of ['--class', '--template']) {
+    if (args.includes(name)) {
+      console.error(`[new] ${name} needs a value — write ${name}=<value>`);
+      return 1;
+    }
+    // Cardinality too (phase-6 round 2, Medium): `--class=feature
+    // --class=hotfix` used to take the first and drop the second, which is a
+    // choice the author did not make.
+    const given = args.filter((a) => a.startsWith(`${name}=`));
+    if (given.length > 1) {
+      console.error(
+        `[new] ${name} is given ${given.length} times (${given.join(', ')}) — one value per run`,
+      );
+      return 1;
+    }
+  }
+  const positional = args.filter((a) => !a.startsWith('--'));
+  // FR-1 declares `--tasks <ID>` and `--review <ID>`: the id is a separate
+  // token. The `=` spelling was an unasked-for convenience outside the declared
+  // grammar (phase-6 round 8, Medium), and a command that accepts a form its
+  // own spec does not name is a second grammar nobody reviewed.
+  for (const name of ['--tasks', '--review']) {
+    const equalsForm = args.find((a) => a.startsWith(`${name}=`));
+    if (equalsForm !== undefined) {
+      console.error(
+        `[new] ${name} takes the id as a separate argument — write \`gate new ${name} <ID>\`, not \`${equalsForm}\``,
+      );
+      return 1;
+    }
+  }
+  const tasksFlags = args.filter((a) => a === '--tasks');
+  const reviewFlags = args.filter((a) => a === '--review');
+
+  if (tasksFlags.length > 0 && reviewFlags.length > 0) {
+    console.error('[new] --tasks and --review are separate artifacts — run one, then the other');
+    return 1;
+  }
+  if (tasksFlags.length > 1 || reviewFlags.length > 1) {
+    console.error('[new] the artifact flag is given twice — one artifact per run');
+    return 1;
+  }
+  const artifactFlag = tasksFlags[0] ?? reviewFlags[0];
+  if (artifactFlag !== undefined) {
+    const kind: CompanionKind = tasksFlags.length > 0 ? 'tasks' : 'review';
+    if (args.some((a) => a.startsWith('--class=') || a.startsWith('--template='))) {
+      console.error(
+        `[new] --class and --template belong to the PRD production; --${kind} instantiates the shipped ${kind} template`,
+      );
+      return 1;
+    }
+    // `--tasks PRD-001` (two tokens) and `--tasks=PRD-001` are both accepted;
+    // anything else positional alongside them is ambiguous.
+    // The id must FOLLOW its flag (phase-6 round 7, High). Taking the first
+    // positional regardless of order made `gate new prd-001 --tasks` write a
+    // tasks artifact, although the declared production is `--tasks <ID>` and
+    // that positional is slug-shaped — the command answered a question the
+    // author did not ask.
+    const flagAt = args.indexOf(artifactFlag);
+    const after = args.slice(flagAt + 1).filter((a) => !a.startsWith('--'));
+    const before = args.slice(0, flagAt).filter((a) => !a.startsWith('--'));
+    if (before.length > 0) {
+      console.error(
+        `[new] the id follows --${kind}; "${before[0]}" precedes it — ` +
+          `write \`gate new --${kind} <ID>\``,
+      );
+      return 1;
+    }
+    const id = after[0];
+    const extras = after.slice(1);
+    if (extras.length > 0) {
+      const got = positional;
+      console.error(
+        `[new] --${kind} takes exactly one id; got ${got.map((a) => `"${a}"`).join(', ')} — a slug creates a PRD, not a companion artifact`,
+      );
+      return 1;
+    }
+    if (id === undefined || id === '') {
+      console.error(`[new] --${kind} needs an id, e.g. gate new --${kind} PRD-001`);
+      return 1;
+    }
+    const { root, config } = loadConfig();
+    try {
+      const result = createCompanion(config, root, kind, id);
+      console.log(`[new] created ${result.relPath} for ${result.id}`);
+      if (result.unresolved.length > 0) {
+        console.log(`[new] unresolved tokens: ${result.unresolved.join(', ')}`);
+      }
+      console.log(
+        kind === 'tasks'
+          ? '[new] next: fill the tasks and the Verification Ledger'
+          : '[new] next: the reviewer fills Verdict, Base SHA, the counts and Quorum',
+      );
+      return 0;
+    } catch (error) {
+      console.error(`[new] ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
+  }
+
+  const slug = positional[0];
   if (!slug) {
-    console.error('usage: gate new <slug> [--class=X] [--template=path]');
+    console.error(NEW_USAGE);
+    return 1;
+  }
+  // The PRD production takes EXACTLY one positional. `gate new first second`
+  // used to write `first` and drop `second` on the floor — a command that
+  // silently ignores an argument has decided something the author did not.
+  if (positional.length > 1) {
+    console.error(
+      `[new] one slug per PRD; got ${positional.map((a) => `"${a}"`).join(', ')} — ` +
+        'quote a multi-word slug or pick one',
+    );
     return 1;
   }
   const cls = args.find((a) => a.startsWith('--class='))?.slice('--class='.length);
@@ -291,10 +416,17 @@ function runNew(args: string[]): number {
     const result = createPrd(config, root, { slug, cls, templatePath });
     console.log(`[new] created ${result.relPath} (${result.id})`);
     if (result.retries > 0) {
-      console.log(`[new] id allocation raced ${result.retries}x with a concurrent gate new — resolved`);
+      console.log(
+        `[new] id allocation raced ${result.retries}x with a concurrent gate new — resolved`,
+      );
     }
     if (result.createdParents) {
-      console.log('[new] parent directories were missing — run `gate init` for the full workflow tree');
+      console.log(
+        '[new] parent directories were missing — run `gate init` for the full workflow tree',
+      );
+    }
+    if (result.unresolved.length > 0) {
+      console.log(`[new] unresolved tokens: ${result.unresolved.join(', ')}`);
     }
     console.log(`[new] next: fill the template, then \`gate check ${result.id}\``);
     return 0;
@@ -320,7 +452,9 @@ function runOpen(args: string[]): number {
   }
   const id = args.find((a) => !a.startsWith('--'));
   if (!id) {
-    console.error('usage: gate open <PRD-XXX> [--steal] [--worktree] [--hours=N] [--agent=identity]');
+    console.error(
+      'usage: gate open <PRD-XXX> [--steal] [--worktree] [--hours=N] [--agent=identity]',
+    );
     return 1;
   }
   const steal = args.includes('--steal');
@@ -363,9 +497,7 @@ function runOpen(args: string[]): number {
     );
     console.log(`[open] lease: ${result.leasePath}`);
     if (result.worktree) {
-      console.log(
-        `[open] worktree: ${result.worktree.relPath} (branch ${result.worktree.branch})`,
-      );
+      console.log(`[open] worktree: ${result.worktree.relPath} (branch ${result.worktree.branch})`);
     }
     for (const warning of result.issues) console.error(`[open] WARNING: ${warning}`);
     return 0;
@@ -378,7 +510,9 @@ function runOpen(args: string[]): number {
 function runRenew(args: string[]): number {
   const unknown = unknownOption(args, ['--hours', '--agent']);
   if (unknown !== null) {
-    console.error(`[renew] unknown option ${unknown} — refusing rather than guessing what it meant`);
+    console.error(
+      `[renew] unknown option ${unknown} — refusing rather than guessing what it meant`,
+    );
     return 1;
   }
   const id = args.find((a) => !a.startsWith('--'));
@@ -414,7 +548,9 @@ function runRenew(args: string[]): number {
 function runRelease(args: string[]): number {
   const unknown = unknownOption(args, ['--force', '--agent']);
   if (unknown !== null) {
-    console.error(`[release] unknown option ${unknown} — refusing rather than guessing what it meant`);
+    console.error(
+      `[release] unknown option ${unknown} — refusing rather than guessing what it meant`,
+    );
     return 1;
   }
   const id = args.find((a) => !a.startsWith('--'));
@@ -438,7 +574,9 @@ function runRelease(args: string[]): number {
       return 0;
     }
     for (const lease of result.released) {
-      const who = lease.foreign ? ` (FORCED — agent ${lease.agent}, expired ${lease.expiresAt})` : '';
+      const who = lease.foreign
+        ? ` (FORCED — agent ${lease.agent}, expired ${lease.expiresAt})`
+        : '';
       console.log(`[release] released ${lease.prd}${who}`);
     }
     for (const note of result.issues) console.error(`[release] ${note}`);
@@ -468,7 +606,9 @@ function runStatus(args: string[]): number {
   // machine output. `gate queue --json` is the command that has it.
   const unknown = unknownOption(args, []);
   if (unknown !== null) {
-    console.error(`[status] unknown option ${unknown} — refusing rather than guessing what it meant`);
+    console.error(
+      `[status] unknown option ${unknown} — refusing rather than guessing what it meant`,
+    );
     return 1;
   }
   const { root, config } = loadConfig();
@@ -499,7 +639,11 @@ function runStatus(args: string[]): number {
     });
     const width = cols.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i]!.length)));
     const pad = (cells: string[]): string[] => cells.map((c, i) => c.padEnd(width[i]!));
-    console.log(pad([...cols]).join('  ').trimEnd());
+    console.log(
+      pad([...cols])
+        .join('  ')
+        .trimEnd(),
+    );
     for (const row of rows) {
       const padded = pad(row);
       padded[2] = paintReadiness(padded[2]!, tier); // colour the readiness verdict
@@ -552,16 +696,12 @@ function runQueue(json: boolean): number {
     for (const s of queue.surfaceRejections)
       for (const r of s.rejected) lines.push(`    ${s.prd}: \`${r.token}\` — ${r.reason}`);
   }
-  push(
-    'IN-FLIGHT',
-    queue.inFlight,
-    (r) => {
-      // Stale leases render their countdown in stale-amber; live leases plain.
-      const remaining = formatLeaseRemaining(r.expiresInSeconds, r.stale);
-      const badge = r.stale ? paint('stale', remaining, tier) : remaining;
-      return `${r.prd}  agent=${r.agent} ${r.phase}  ${badge}${r.worktree ? ` ${r.worktree}` : ''}`;
-    },
-  );
+  push('IN-FLIGHT', queue.inFlight, (r) => {
+    // Stale leases render their countdown in stale-amber; live leases plain.
+    const remaining = formatLeaseRemaining(r.expiresInSeconds, r.stale);
+    const badge = r.stale ? paint('stale', remaining, tier) : remaining;
+    return `${r.prd}  agent=${r.agent} ${r.phase}  ${badge}${r.worktree ? ` ${r.worktree}` : ''}`;
+  });
   push(
     'BLOCKED',
     queue.blocked,
@@ -597,7 +737,9 @@ function findRecord(
 function runDoctor(args: string[]): number {
   const unknown = unknownOption(args, ['--memory', '--json']);
   if (unknown !== null) {
-    console.error(`[doctor] unknown option ${unknown} — refusing rather than guessing what it meant`);
+    console.error(
+      `[doctor] unknown option ${unknown} — refusing rather than guessing what it meant`,
+    );
     return 1;
   }
   if (!args.includes('--memory')) {
@@ -640,7 +782,9 @@ function runDoctor(args: string[]): number {
   const slot = { pass: 'green', warn: 'amber', fail: 'red' } as const;
   console.log(`[doctor --memory] ${config.memory.enabled ? 'contract ON' : 'contract OFF'}`);
   for (const check of report.checks) {
-    console.log(`  ${paint(slot[check.severity], glyph[check.severity], tier)} ${check.id}: ${check.detail}`);
+    console.log(
+      `  ${paint(slot[check.severity], glyph[check.severity], tier)} ${check.id}: ${check.detail}`,
+    );
     if (check.remedy !== undefined) console.log(`      → ${check.remedy}`);
   }
   const fails = report.checks.filter((c) => c.severity === 'fail').length;
@@ -671,7 +815,9 @@ function runMemory(args: string[]): number {
   const rest = args.filter((a) => a !== 'find');
   const unknown = unknownOption(rest, ['--query', '--paths', '--tag', '--limit', '--json']);
   if (unknown !== null) {
-    console.error(`[memory] unknown option ${unknown} — refusing rather than guessing what it meant`);
+    console.error(
+      `[memory] unknown option ${unknown} — refusing rather than guessing what it meant`,
+    );
     return 1;
   }
   const value = (name: string): string | undefined =>
@@ -743,12 +889,20 @@ function runValueScoreSweep(config: WorkflowConfig, root: string): number {
     } catch (error) {
       // A record naming a file we cannot read is a finding, not a skip: the
       // state snapshot and the tree disagree.
-      failures.push(`${record.prd}: cannot read ${rel} (${error instanceof Error ? error.message : String(error)})`);
+      failures.push(
+        `${record.prd}: cannot read ${rel} (${error instanceof Error ? error.message : String(error)})`,
+      );
       continue;
     }
     const cutoff = config.valueScoring.enforceFrom;
-    if (cutoff !== undefined && record.number < cutoff && scoreValueHeader(config, content).problem?.kind === 'absent') {
-      skipped.push(`${record.prd}: no header, and id ${record.number} is before the cutoff of ${cutoff}`);
+    if (
+      cutoff !== undefined &&
+      record.number < cutoff &&
+      scoreValueHeader(config, content).problem?.kind === 'absent'
+    ) {
+      skipped.push(
+        `${record.prd}: no header, and id ${record.number} is before the cutoff of ${cutoff}`,
+      );
       continue;
     }
     if (scoreValueHeader(config, content).problem?.kind === 'absent') headerless++;
@@ -769,9 +923,17 @@ function runValueScoreSweep(config: WorkflowConfig, root: string): number {
 }
 
 function runCheck(args: string[]): number {
-  const unknown = unknownOption(args, ['--wiring', '--value-score', '--review-artifacts', '--durable-artifacts', '--prompts']);
+  const unknown = unknownOption(args, [
+    '--wiring',
+    '--value-score',
+    '--review-artifacts',
+    '--durable-artifacts',
+    '--prompts',
+  ]);
   if (unknown !== null) {
-    console.error(`[check] unknown option ${unknown} — refusing rather than guessing what it meant`);
+    console.error(
+      `[check] unknown option ${unknown} — refusing rather than guessing what it meant`,
+    );
     return 1;
   }
   const { root, config } = loadConfig();
@@ -871,7 +1033,9 @@ function runCheck(args: string[]): number {
 
   const idArg = args.find((a) => !a.startsWith('-'));
   if (!idArg) {
-    console.error('usage: gate check PRD-XXX | gate check --wiring | gate check --prompts | gate check --review-artifacts | gate check --durable-artifacts');
+    console.error(
+      'usage: gate check PRD-XXX | gate check --wiring | gate check --prompts | gate check --review-artifacts | gate check --durable-artifacts',
+    );
     return 1;
   }
   const found = findRecord(config, root, idArg);
@@ -1184,9 +1348,9 @@ function runRun(args: string[], { mergeOnly = false } = {}): number {
           id,
           phase: 'merge',
           why:
-          `the checkout at ${stamps.worktree} carries workflow artifacts differing from ` +
-          `'${config.branches.base}' (${unauthorized.join(', ')}) — merge or rebase ` +
-          `${config.branches.base} into ${stamps.branch} first — nothing ran, nothing merged`,
+            `the checkout at ${stamps.worktree} carries workflow artifacts differing from ` +
+            `'${config.branches.base}' (${unauthorized.join(', ')}) — merge or rebase ` +
+            `${config.branches.base} into ${stamps.branch} first — nothing ran, nothing merged`,
           results: [],
         }),
       );
@@ -1308,7 +1472,12 @@ function runRun(args: string[], { mergeOnly = false } = {}): number {
           : null;
     if (drift !== null) {
       console.error(
-        stopCard({ id, phase: 'merge', why: `${drift} — nothing was merged`, results: outcome.results }),
+        stopCard({
+          id,
+          phase: 'merge',
+          why: `${drift} — nothing was merged`,
+          results: outcome.results,
+        }),
       );
       return 1;
     }
@@ -1478,7 +1647,9 @@ export function main(argv: string[]): number {
       // written by listing the verbs that sound mutating.
       const unknown = unknownOption(rest, ['--json']);
       if (unknown !== null) {
-        console.error(`[queue] unknown option ${unknown} — refusing rather than guessing what it meant`);
+        console.error(
+          `[queue] unknown option ${unknown} — refusing rather than guessing what it meant`,
+        );
         return 1;
       }
       return runQueue(rest.includes('--json'));

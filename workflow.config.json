@@ -7,6 +7,9 @@
       ".cursor/rules/brain.mdc"
     ]
   },
+  "branches": {
+    "base": "development"
+  },
   "sharedAppendOnly": [
     "package.json",
     "pnpm-lock.yaml",
